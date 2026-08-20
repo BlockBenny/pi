@@ -99,6 +99,9 @@ export interface Terminal {
 
 	// Progress indicator (OSC 9;4)
 	setProgress(active: boolean): void;
+
+	// Pause terminal-owned animation output while the TUI is cooperatively hidden.
+	setRenderSuspended?(suspended: boolean): void;
 }
 
 const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
@@ -135,6 +138,9 @@ export class ProcessTerminal implements Terminal {
 	private stdinBuffer?: StdinBuffer;
 	private stdinDataHandler?: (data: string) => void;
 	private progressInterval?: ReturnType<typeof setInterval>;
+	private progressActive = false;
+	private progressClearPending = false;
+	private renderSuspended = false;
 	private writeLogPath = (() => {
 		const env = process.env.PI_TUI_WRITE_LOG || "";
 		if (!env) return "";
@@ -432,9 +438,10 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	stop(): void {
-		if (this.clearProgressInterval()) {
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-		}
+		const hadProgress = this.clearProgressInterval() || this.progressActive || this.progressClearPending;
+		this.progressActive = false;
+		this.progressClearPending = false;
+		if (hadProgress) process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
@@ -535,18 +542,40 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	setProgress(active: boolean): void {
+		this.progressActive = active;
 		if (active) {
-			// OSC 9;4;3 - indeterminate progress
-			process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
-			if (!this.progressInterval) {
-				this.progressInterval = setInterval(() => {
-					process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
-				}, TERMINAL_PROGRESS_KEEPALIVE_MS);
-			}
+			this.progressClearPending = false;
+			if (!this.renderSuspended) this.startProgressOutput();
 		} else {
 			this.clearProgressInterval();
-			// OSC 9;4;0 - clear progress
+			if (this.renderSuspended) {
+				this.progressClearPending = true;
+			} else {
+				this.progressClearPending = false;
+				process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+			}
+		}
+	}
+
+	setRenderSuspended(suspended: boolean): void {
+		if (this.renderSuspended === suspended) return;
+		this.renderSuspended = suspended;
+		if (suspended) {
+			this.clearProgressInterval();
+		} else if (this.progressActive) {
+			this.startProgressOutput();
+		} else if (this.progressClearPending) {
+			this.progressClearPending = false;
 			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+		}
+	}
+
+	private startProgressOutput(): void {
+		process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
+		if (!this.progressInterval) {
+			this.progressInterval = setInterval(() => {
+				process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
+			}, TERMINAL_PROGRESS_KEEPALIVE_MS);
 		}
 	}
 

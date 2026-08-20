@@ -309,6 +309,8 @@ export interface TUI extends Component {
 	stop(options?: TuiStopOptions): void;
 	renderNow(force?: boolean): void;
 	requestRender(force?: boolean): void;
+	setRenderSuspended(suspended: boolean): void;
+	isRenderSuspended(): boolean;
 	addInputListener(listener: TuiInputListener): () => void;
 	removeInputListener(listener: TuiInputListener): void;
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void;
@@ -337,6 +339,7 @@ export abstract class TuiBase extends Container implements TUI {
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	public onDebug?: () => void;
 	private renderRequested = false;
+	private renderSuspended = false;
 	private immediateRenderScheduled = false;
 	private renderTimer: NodeJS.Timeout | undefined;
 	private lastRenderAt = 0;
@@ -703,11 +706,15 @@ export abstract class TuiBase extends Container implements TUI {
 			() => this.requestRender(),
 		);
 		this.afterTerminalStart();
+		this.terminal.setRenderSuspended?.(this.renderSuspended);
 		this.terminal.hideCursor();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}
 		this.queryCellSize();
+		// stop() cancels render timers but intentionally retains pending component state. Clear the
+		// coalescing flag so restart always schedules that fresh frame.
+		this.renderRequested = false;
 		this.requestRender();
 	}
 
@@ -762,6 +769,10 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	renderNow(force = false): void {
+		if (this.renderSuspended) {
+			this.renderRequested = true;
+			return;
+		}
 		if (force) this.resetRenderState();
 		this.renderRequested = false;
 		this.cancelRenderTimer();
@@ -770,6 +781,10 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	requestRender(force = false): void {
+		if (this.renderSuspended) {
+			this.renderRequested = true;
+			return;
+		}
 		if (force) {
 			this.resetRenderState();
 			this.requestImmediateRender();
@@ -780,6 +795,33 @@ export abstract class TuiBase extends Container implements TUI {
 		process.nextTick(() => this.scheduleRender());
 	}
 
+	setRenderSuspended(suspended: boolean): void {
+		if (this.renderSuspended === suspended) return;
+		this.renderSuspended = suspended;
+		if (suspended) {
+			this.terminal.setRenderSuspended?.(true);
+			this.cancelRenderTimer();
+			return;
+		}
+
+		// A successful resume acknowledgement means a fresh, full frame has already
+		// been emitted from the current component state.
+		this.renderRequested = false;
+		this.cancelRenderTimer();
+		if (this.stopped) {
+			this.renderRequested = true;
+			return;
+		}
+		this.terminal.setRenderSuspended?.(false);
+		this.resetRenderState();
+		this.lastRenderAt = performance.now();
+		this.doRender();
+	}
+
+	isRenderSuspended(): boolean {
+		return this.renderSuspended;
+	}
+
 	private requestImmediateRender(): void {
 		this.cancelRenderTimer();
 		this.renderRequested = true;
@@ -787,7 +829,7 @@ export abstract class TuiBase extends Container implements TUI {
 		this.immediateRenderScheduled = true;
 		process.nextTick(() => {
 			this.immediateRenderScheduled = false;
-			if (this.stopped || !this.renderRequested) return;
+			if (this.stopped || this.renderSuspended || !this.renderRequested) return;
 			// A previously queued scheduleRender() can create a timer before this
 			// callback runs. User input must preempt that throttled frame.
 			this.cancelRenderTimer();
@@ -804,14 +846,14 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private scheduleRender(): void {
-		if (this.stopped || this.renderTimer || !this.renderRequested) {
+		if (this.stopped || this.renderSuspended || this.renderTimer || !this.renderRequested) {
 			return;
 		}
 		const elapsed = performance.now() - this.lastRenderAt;
 		const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
-			if (this.stopped || !this.renderRequested) {
+			if (this.stopped || this.renderSuspended || !this.renderRequested) {
 				return;
 			}
 			this.renderRequested = false;

@@ -157,6 +157,7 @@ import { UserMessageSelectorComponent } from "./components/user-message-selector
 import { editInExternalEditor } from "./external-editor.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getModelSearchText } from "./model-search.ts";
+import { RenderControlServer } from "./render-control-server.ts";
 import {
 	getAvailableThemes,
 	getAvailableThemesWithPaths,
@@ -529,6 +530,7 @@ export class InteractiveMode {
 	// Agent subscription unsubscribe function
 	private unsubscribe?: () => void;
 	private signalCleanupHandlers: Array<() => void> = [];
+	private renderControlServer: RenderControlServer | undefined;
 
 	// Track if editor is in bash mode (text starts with !)
 	private isBashMode = false;
@@ -660,6 +662,23 @@ export class InteractiveMode {
 			onChanged: () => this.updateEditorBorderColor(),
 			initialThemeSetting: options.initialThemeSetting,
 		});
+	}
+
+	private async startRenderControlServer(): Promise<void> {
+		const socketPath = process.env.PI_RENDER_CONTROL_SOCKET;
+		const token = process.env.ORCHSTER_SESSION_TOKEN;
+		if (!socketPath || !token) return;
+		const server = new RenderControlServer(socketPath, token, (suspended) => {
+			this.ui.setRenderSuspended(suspended);
+		});
+		try {
+			await server.start();
+			this.renderControlServer = server;
+		} catch {
+			// Cooperative suspension is optional. Orchster keeps its TerminalFeedGate fallback
+			// when the local control socket cannot be created or connected.
+			await server.close();
+		}
 	}
 
 	private getAutocompleteSourceTag(sourceInfo?: SourceInfo): string | undefined {
@@ -908,6 +927,7 @@ export class InteractiveMode {
 		const showHardwareCursor = previousUi.getShowHardwareCursor();
 		const clearOnShrink = previousUi.getClearOnShrink();
 		const onDebug = previousUi.onDebug;
+		const renderSuspended = previousUi.isRenderSuspended();
 		if (previousUi instanceof TuiMainScreen) {
 			this.mainScreenRenderState = previousUi.captureRenderState();
 		}
@@ -925,6 +945,7 @@ export class InteractiveMode {
 			onRightClickPaste: this.onRightClickPaste,
 		});
 		nextUi.setClearOnShrink(clearOnShrink);
+		nextUi.setRenderSuspended(renderSuspended);
 		nextUi.onDebug = onDebug;
 		if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState) {
 			nextUi.restoreRenderState(this.mainScreenRenderState);
@@ -1010,6 +1031,7 @@ export class InteractiveMode {
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
 		this.ui.start();
 		this.isInitialized = true;
+		await this.startRenderControlServer();
 
 		await this.themeController.applyFromSettings();
 
@@ -6700,6 +6722,10 @@ export class InteractiveMode {
 		if (this.isInitialized) {
 			this.stopInteractiveTui(fullscreenExitOutput);
 			this.isInitialized = false;
+		}
+		if (this.renderControlServer) {
+			void this.renderControlServer.close();
+			this.renderControlServer = undefined;
 		}
 		this.unregisterSignalHandlers();
 	}
