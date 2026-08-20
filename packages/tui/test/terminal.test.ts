@@ -238,6 +238,47 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 });
 
 describe("ProcessTerminal progress", () => {
+	it("defers progress clearing until rendering resumes", () => {
+		const terminal = new ProcessTerminal();
+		const writes: string[] = [];
+		const previousWrite = process.stdout.write;
+
+		process.stdout.write = ((chunk: string | Uint8Array) => {
+			writes.push(String(chunk));
+			return true;
+		}) as typeof process.stdout.write;
+
+		try {
+			terminal.setRenderSuspended(true);
+			terminal.setProgress(false);
+			assert.deepEqual(writes, []);
+			terminal.setRenderSuspended(false);
+			assert.deepEqual(writes, ["\x1b]9;4;0\x07"]);
+		} finally {
+			process.stdout.write = previousWrite;
+		}
+	});
+
+	it("clears deferred progress during terminal shutdown", () => {
+		const terminal = new ProcessTerminal();
+		const writes: string[] = [];
+		const previousWrite = process.stdout.write;
+
+		process.stdout.write = ((chunk: string | Uint8Array) => {
+			writes.push(String(chunk));
+			return true;
+		}) as typeof process.stdout.write;
+
+		try {
+			terminal.setRenderSuspended(true);
+			terminal.setProgress(false);
+			terminal.stop();
+			assert.equal(writes[0], "\x1b]9;4;0\x07");
+		} finally {
+			process.stdout.write = previousWrite;
+		}
+	});
+
 	it("writes a valid OSC 9;4 clear sequence", () => {
 		const terminal = new ProcessTerminal();
 		const writes: string[] = [];
